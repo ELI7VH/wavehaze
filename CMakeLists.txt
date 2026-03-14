@@ -37,6 +37,7 @@ target_link_libraries(wavehaze PRIVATE
     SDL2::SDL2main
     opengl32
     winhttp
+    mfplat mf mfreadwrite mfuuid ole32
 )
 
 # Copy default shader next to exe

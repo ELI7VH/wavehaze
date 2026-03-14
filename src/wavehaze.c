@@ -56,6 +56,9 @@ typedef ptrdiff_t GLsizeiptr;
 #ifndef GL_TEXTURE1
 #define GL_TEXTURE1               0x84C1
 #endif
+#ifndef GL_TEXTURE2
+#define GL_TEXTURE2               0x84C2
+#endif
 
 /* ── GL 3.3 function pointers ──────────────────────────────── */
 
@@ -339,8 +342,13 @@ static void process_audio(const float *stereo, int frames)
 static char shader_path[512] = "default.glsl";
 static time_t shader_mtime   = 0;
 static GLuint viz_prog = 0, ovl_prog = 0;
-static GLuint audio_tex = 0, ovl_tex = 0;
+static GLuint audio_tex = 0, ovl_tex = 0, cam_tex = 0;
 static GLuint vao = 0, vbo = 0;
+
+/* Webcam */
+#include "webcam.h"
+static WebcamCtx webcam = {0};
+static int       webcam_enabled = 0;
 
 /* Ping-pong framebuffers for feedback/trails */
 static GLuint fb_fbo[2]  = {0, 0};   /* framebuffer objects */
@@ -971,6 +979,19 @@ static void render_overlay(int win_w) {
             ovl_rect(4, 12, 4, 4, RGBA(0xDD, 0x44, 0x44, 0xFF));
         }
         ovl_text(12, 11, asrc, RGBA(0x88, 0x88, 0x88, 0xFF));
+
+        /* Webcam status */
+        if (webcam_enabled) {
+            if (webcam.active) {
+                char wcam[64];
+                snprintf(wcam, sizeof(wcam), "webcam: %dx%d", webcam.width, webcam.height);
+                ovl_rect(4, 21, 4, 4, RGBA(0x44, 0xDD, 0x44, 0xFF));
+                ovl_text(12, 20, wcam, RGBA(0x88, 0x88, 0x88, 0xFF));
+            } else {
+                ovl_rect(4, 21, 4, 4, RGBA(0xDD, 0x44, 0x44, 0xFF));
+                ovl_text(12, 20, "webcam: off", RGBA(0x88, 0x88, 0x88, 0xFF));
+            }
+        }
     }
 
     /* Available effects list below status */
@@ -981,7 +1002,7 @@ static void render_overlay(int win_w) {
             "feedback", "kaleidoscope", NULL
         };
         int fx_x = 12;
-        int fx_y = 22;
+        int fx_y = webcam_enabled ? 32 : 22;
         for (int i = 0; fx_names[i]; i++) {
             int len = (int)strlen(fx_names[i]) * 6 + 8;
             if (fx_x + len > ovl_w - 8) {
@@ -1115,14 +1136,17 @@ int main(int argc, char *argv[])
             strncpy(cw_host, argv[++i], sizeof(cw_host) - 1);
         else if (strcmp(argv[i], "-cp") == 0 && i + 1 < argc)
             cw_port = atoi(argv[++i]);
+        else if (strcmp(argv[i], "-w") == 0 || strcmp(argv[i], "--webcam") == 0)
+            webcam_enabled = 1;
         else {
-            fprintf(stderr, "wavehaze — GLSL audio visualizer + AI chat\n"
-                "  -s PATH   Shader file (default: default.glsl)\n"
-                "  -H HOST   LM Studio host (default: %s)\n"
-                "  -P PORT   LM Studio port (default: %d)\n"
-                "  -ch HOST  codewave host (default: %s)\n"
-                "  -cp PORT  codewave port (default: %d)\n"
-                "  Tab       Toggle chat overlay\n", lm_host, lm_port, cw_host, cw_port);
+            fprintf(stderr, "wavehaze — GLSL audio visualizer\n"
+                "  -s PATH    Shader file (default: default.glsl)\n"
+                "  -H HOST    LM Studio host (default: %s)\n"
+                "  -P PORT    LM Studio port (default: %d)\n"
+                "  -ch HOST   codewave host (default: %s)\n"
+                "  -cp PORT   codewave port (default: %d)\n"
+                "  -w         Enable webcam input (iChannel2)\n"
+                "  Tab        Toggle chat overlay\n", lm_host, lm_port, cw_host, cw_port);
             return 0;
         }
     }
@@ -1193,6 +1217,15 @@ int main(int argc, char *argv[])
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
+    /* Webcam texture (iChannel2) */
+    glGenTextures(1, &cam_tex);
+    glBindTexture(GL_TEXTURE_2D, cam_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 640, 480, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
     /* Ping-pong FBOs for feedback */
     fb_setup(win_w, win_h);
 
@@ -1216,9 +1249,23 @@ int main(int argc, char *argv[])
     if (load_viz() < 0)
         fprintf(stderr, "Initial shader load failed\n");
 
-    /* Open shared memory (non-fatal) */
+    /* Open WHIP shared memory (non-fatal) */
     if (shm_open() < 0)
         fprintf(stderr, "WHIP connector not found (will retry)\n");
+
+    /* Open webcam if enabled */
+    if (webcam_enabled) {
+        if (webcam_open(&webcam, 0, 640, 480) == 0) {
+            /* Resize cam_tex to actual webcam dimensions */
+            glBindTexture(GL_TEXTURE_2D, cam_tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, webcam.width, webcam.height, 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            fprintf(stderr, "Webcam: %dx%d → iChannel2\n", webcam.width, webcam.height);
+        } else {
+            fprintf(stderr, "Webcam: failed to open (iChannel2 disabled)\n");
+            webcam_enabled = 0;
+        }
+    }
 
     /* Detect LM Studio model */
     detect_model();
@@ -1361,6 +1408,20 @@ int main(int argc, char *argv[])
         glActiveTexture(GL_TEXTURE1);
         glBindTexture(GL_TEXTURE_2D, fb_tex[fb_prev]);
 
+        /* Upload webcam as iChannel2 */
+        if (webcam_enabled && webcam.active) {
+            if (webcam_poll(&webcam)) {
+                glActiveTexture(GL_TEXTURE0 + 2);
+                glBindTexture(GL_TEXTURE_2D, cam_tex);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
+                                webcam.width, webcam.height,
+                                GL_RGBA, GL_UNSIGNED_BYTE, webcam.pixels);
+            } else {
+                glActiveTexture(GL_TEXTURE0 + 2);
+                glBindTexture(GL_TEXTURE_2D, cam_tex);
+            }
+        }
+
         /* Render viz into current FBO */
         glBindFramebuffer(GL_FRAMEBUFFER, fb_fbo[fb_cur]);
         glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
@@ -1374,11 +1435,31 @@ int main(int argc, char *argv[])
                         (float)win_w, (float)win_h);
             glUniform1i(glGetUniformLocation(viz_prog, "iChannel0"), 0);
             glUniform1i(glGetUniformLocation(viz_prog, "iChannel1"), 1);
+            glUniform1i(glGetUniformLocation(viz_prog, "iChannel2"), 2);
             glUniform1f(glGetUniformLocation(viz_prog, "iBass"), au_bass);
             glUniform1f(glGetUniformLocation(viz_prog, "iMid"),  au_mid);
             glUniform1f(glGetUniformLocation(viz_prog, "iHigh"), au_high);
             glUniform1f(glGetUniformLocation(viz_prog, "iPeak"), au_peak);
             glUniform1f(glGetUniformLocation(viz_prog, "iRMS"),  au_rms);
+
+            /* Extended uniforms (Tier 1+ WHIP) */
+            if (whip_has_bands && whip_base) {
+                WhipBands *b = whip_bands(whip_base);
+                glUniform1f(glGetUniformLocation(viz_prog, "iSub"), b->sub);
+                glUniform1f(glGetUniformLocation(viz_prog, "iBrightness"), b->brightness);
+                glUniform1f(glGetUniformLocation(viz_prog, "iOnset"), b->onset);
+                glUniform1f(glGetUniformLocation(viz_prog, "iEnergyDelta"), b->energy_delta);
+                glUniform1f(glGetUniformLocation(viz_prog, "iBPM"), b->bpm);
+                glUniform1f(glGetUniformLocation(viz_prog, "iBeatPhase"), b->beat_phase);
+            }
+
+            /* Transport uniforms (Tier 2 WHIP) */
+            if (whip_base && whip_header(whip_base)->tier >= 2) {
+                WhipTransport *tr = whip_transport(whip_base);
+                glUniform1f(glGetUniformLocation(viz_prog, "iPlaying"), (float)tr->playing);
+                glUniform1f(glGetUniformLocation(viz_prog, "iSpeed"), tr->speed);
+            }
+
             glBindVertexArray(vao);
             glDrawArrays(GL_TRIANGLES, 0, 3);
         }
@@ -1417,10 +1498,12 @@ int main(int argc, char *argv[])
     }
 
     /* Cleanup */
+    if (webcam_enabled && webcam.active) webcam_close(&webcam);
     shm_close();
     if (viz_prog) glDeleteProgram(viz_prog);
     if (ovl_prog) glDeleteProgram(ovl_prog);
     if (audio_tex) glDeleteTextures(1, &audio_tex);
+    if (cam_tex)   glDeleteTextures(1, &cam_tex);
     if (ovl_tex)   glDeleteTextures(1, &ovl_tex);
     if (fb_fbo[0]) glDeleteFramebuffers(2, fb_fbo);
     if (fb_tex[0]) glDeleteTextures(2, fb_tex);

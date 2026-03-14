@@ -1,0 +1,34 @@
+{
+  "shader": "shaders/default.glsl",
+
+  "api": {
+    "enabled": true,
+    "port": 7778
+  },
+
+  "shader_editor": {
+    "endpoint": "http://127.0.0.1:7777/recipe",
+    "note": "Where chat messages are forwarded. Set to any LLM-powered endpoint."
+  },
+
+  "inputs": {
+    "audio": {
+      "note": "Audio comes from a WHIP connector (whip-wasapi, whip-waveloop, etc.)",
+      "whip_name": "WaveHaze_WHIP"
+    },
+    "webcam": {
+      "enabled": false,
+      "device": 0
+    },
+    "feedback": {
+      "enabled": true
+    }
+  },
+
+  "window": {
+    "width": 1280,
+    "height": 720,
+    "fullscreen": false,
+    "title": "wavehaze"
+  }
+}
