@@ -1,0 +1,13 @@
+build/
+*.exe
+*.obj
+*.o
+*.pdb
+*.ilk
+*.lib
+*.exp
+__pycache__/
+*.pyc
+.env
+*.recipe.json
+codewave/codewave.log
