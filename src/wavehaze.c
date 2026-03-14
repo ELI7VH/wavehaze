@@ -166,6 +166,13 @@ static int gl_load_all(void)
 #define glCheckFramebufferStatus glCheckFramebufferStatus_
 #define glBlitFramebuffer   glBlitFramebuffer_
 
+/* ── Built-in system audio capture (fallback) ──────────────── */
+
+#include "audio_capture.h"
+
+static AudioCapture builtin_audio = {0};
+static int          use_builtin_audio = 0;  /* 1 = no WHIP, using system loopback */
+
 /* ── WHIP shared memory reader ─────────────────────────────── */
 
 #include "whip.h"
@@ -974,8 +981,11 @@ static void render_overlay(int win_w) {
         if (whip_base) {
             snprintf(asrc, sizeof(asrc), "audio: %s", whip_source[0] ? whip_source : "WHIP");
             ovl_rect(4, 12, 4, 4, RGBA(0x44, 0xDD, 0x44, 0xFF));
+        } else if (use_builtin_audio && builtin_audio.active) {
+            snprintf(asrc, sizeof(asrc), "audio: System Audio (%d Hz)", builtin_audio.sample_rate);
+            ovl_rect(4, 12, 4, 4, RGBA(0x44, 0xDD, 0x44, 0xFF));
         } else {
-            snprintf(asrc, sizeof(asrc), "audio: no connector");
+            snprintf(asrc, sizeof(asrc), "audio: no source");
             ovl_rect(4, 12, 4, 4, RGBA(0xDD, 0x44, 0x44, 0xFF));
         }
         ovl_text(12, 11, asrc, RGBA(0x88, 0x88, 0x88, 0xFF));
@@ -1249,9 +1259,16 @@ int main(int argc, char *argv[])
     if (load_viz() < 0)
         fprintf(stderr, "Initial shader load failed\n");
 
-    /* Open WHIP shared memory (non-fatal) */
-    if (shm_open() < 0)
-        fprintf(stderr, "WHIP connector not found (will retry)\n");
+    /* Open WHIP shared memory, fall back to built-in system audio */
+    if (shm_open() < 0) {
+        fprintf(stderr, "No WHIP connector found, starting system audio capture...\n");
+        if (audio_capture_start(&builtin_audio) == 0) {
+            use_builtin_audio = 1;
+            strncpy(whip_source, "System Audio", sizeof(whip_source) - 1);
+        } else {
+            fprintf(stderr, "System audio capture failed (no audio input)\n");
+        }
+    }
 
     /* Open webcam if enabled */
     if (webcam_enabled) {
@@ -1372,13 +1389,28 @@ int main(int argc, char *argv[])
         }
 
 
-        /* Retry WHIP connection */
-        if (!whip_base && frame % 90 == 0)
+        /* Retry WHIP connection (switch away from built-in if connector appears) */
+        if (!whip_base && !use_builtin_audio && frame % 90 == 0)
             shm_open();
+        if (!whip_base && frame % 300 == 0) {
+            /* Periodically check if a WHIP connector has appeared */
+            if (shm_open() == 0 && use_builtin_audio) {
+                fprintf(stderr, "WHIP connector detected, switching from system audio\n");
+                audio_capture_stop(&builtin_audio);
+                use_builtin_audio = 0;
+            }
+        }
 
-        /* Poll audio */
-        if (shm_poll())
-            process_audio(shm_buf, shm_frames);
+        /* Poll audio — from WHIP or built-in capture */
+        if (whip_base) {
+            if (shm_poll())
+                process_audio(shm_buf, shm_frames);
+        } else if (use_builtin_audio) {
+            static float cap_buf[AC_RING_FRAMES * 2];
+            int n = audio_capture_read(&builtin_audio, cap_buf, 1024);
+            if (n > 0)
+                process_audio(cap_buf, n);
+        }
 
         /* Hot reload */
         if (frame % 30 == 0)
@@ -1498,6 +1530,7 @@ int main(int argc, char *argv[])
     }
 
     /* Cleanup */
+    if (use_builtin_audio) audio_capture_stop(&builtin_audio);
     if (webcam_enabled && webcam.active) webcam_close(&webcam);
     shm_close();
     if (viz_prog) glDeleteProgram(viz_prog);
