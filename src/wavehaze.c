@@ -59,6 +59,15 @@ typedef ptrdiff_t GLsizeiptr;
 #ifndef GL_TEXTURE2
 #define GL_TEXTURE2               0x84C2
 #endif
+#ifndef GL_TEXTURE3
+#define GL_TEXTURE3               0x84C3
+#endif
+#ifndef GL_TEXTURE4
+#define GL_TEXTURE4               0x84C4
+#endif
+#ifndef GL_RED
+#define GL_RED                    0x1903
+#endif
 
 /* ── GL 3.3 function pointers ──────────────────────────────── */
 
@@ -173,6 +182,24 @@ static int gl_load_all(void)
 static AudioCapture builtin_audio = {0};
 static int          use_builtin_audio = 0;  /* 1 = no WHIP, using system loopback */
 
+/* ── Video looper ──────────────────────────────────────────── */
+
+#include "video_looper.h"
+
+static VidLoop      vid_loop = {0};
+static int          vidloop_enabled = 0;    /* activated via chat command */
+static GLuint       vidloop_tex = 0;        /* iChannel3 when looping */
+
+/* ── Vision input (hand tracking, pose, segmentation) ──────── */
+
+#include "vision.h"
+
+static HANDLE   vision_shm_handle = NULL;
+static void    *vision_base       = NULL;
+static int64_t  vision_seq        = -1;
+static int      vision_active     = 0;
+static GLuint   mask_tex          = 0;      /* iChannel4: segmentation mask */
+
 /* ── WHIP shared memory reader ─────────────────────────────── */
 
 #include "whip.h"
@@ -239,6 +266,44 @@ static int shm_poll(void) {
 static void shm_close(void) {
     if (whip_base) whip_close(whip_base, whip_shm_handle);
     whip_base = NULL; whip_shm_handle = NULL;
+}
+
+/* ── Vision shared memory reader ───────────────────────────── */
+
+static int vis_open(void) {
+    vision_base = vision_open(&vision_shm_handle);
+    if (!vision_base) return -1;
+    if (!vision_valid(vision_base)) {
+        vision_close(vision_base, vision_shm_handle);
+        vision_base = NULL; vision_shm_handle = NULL;
+        return -1;
+    }
+    VisionHeader *hdr = vision_header(vision_base);
+    fprintf(stderr, "Vision connected: %s (features=0x%x)\n",
+            hdr->source_name, hdr->features);
+    vision_active = 1;
+    return 0;
+}
+
+static int vis_poll(void) {
+    if (!vision_base) return 0;
+    VisionHeader *hdr = vision_header(vision_base);
+    if (hdr->magic != VISION_MAGIC) {
+        vision_close(vision_base, vision_shm_handle);
+        vision_base = NULL; vision_shm_handle = NULL;
+        vision_active = 0;
+        return 0;
+    }
+    int64_t seq = hdr->sequence;
+    if (seq == vision_seq) return 0;
+    vision_seq = seq;
+    return 1;
+}
+
+static void vis_close(void) {
+    if (vision_base) vision_close(vision_base, vision_shm_handle);
+    vision_base = NULL; vision_shm_handle = NULL;
+    vision_active = 0;
 }
 
 /* ── FFT (512-point Cooley-Tukey) ──────────────────────────── */
@@ -1004,6 +1069,38 @@ static void render_overlay(int win_w) {
         }
     }
 
+    /* Vision status */
+    {
+        int vis_y = webcam_enabled ? 29 : 20;
+        if (vision_active && vision_base) {
+            VisionHeader *vh = vision_header(vision_base);
+            char vstat[96];
+            snprintf(vstat, sizeof(vstat), "vision: %s (hands:%d pose:%d)",
+                     vh->source_name, vh->hand_count, vh->pose_detected);
+            ovl_rect(4, vis_y, 4, 4, RGBA(0x44, 0xDD, 0x44, 0xFF));
+            ovl_text(12, vis_y - 1, vstat, RGBA(0x88, 0x88, 0x88, 0xFF));
+        } else {
+            ovl_rect(4, vis_y, 4, 4, RGBA(0x55, 0x55, 0x55, 0xFF));
+            ovl_text(12, vis_y - 1, "vision: not connected", RGBA(0x55, 0x55, 0x55, 0xFF));
+        }
+
+        /* Video looper status */
+        if (vidloop_enabled) {
+            int vl_y = vis_y + 9;
+            char vlstat[64];
+            if (vid_loop.loop_active) {
+                snprintf(vlstat, sizeof(vlstat), "looper: %d frames %dx%d tiles",
+                         vid_loop.loop_len, vid_loop.tile_cols, vid_loop.tile_rows);
+                ovl_rect(4, vl_y, 4, 4, RGBA(0x44, 0xDD, 0x44, 0xFF));
+            } else {
+                snprintf(vlstat, sizeof(vlstat), "looper: recording (%d frames)",
+                         vid_loop.total_written);
+                ovl_rect(4, vl_y, 4, 4, RGBA(0xFF, 0xCC, 0x44, 0xFF));
+            }
+            ovl_text(12, vl_y - 1, vlstat, RGBA(0x88, 0x88, 0x88, 0xFF));
+        }
+    }
+
     /* Available effects list below status */
     {
         static const char *fx_names[] = {
@@ -1012,7 +1109,8 @@ static void render_overlay(int win_w) {
             "feedback", "kaleidoscope", NULL
         };
         int fx_x = 12;
-        int fx_y = webcam_enabled ? 32 : 22;
+        int fx_y = 48;  /* below all status lines */
+        if (vidloop_enabled) fx_y += 9;
         for (int i = 0; fx_names[i]; i++) {
             int len = (int)strlen(fx_names[i]) * 6 + 8;
             if (fx_x + len > ovl_w - 8) {
@@ -1127,6 +1225,410 @@ static void cw_stop(void) {
     }
 }
 
+/* ── Render state (globals for render_frame + event watcher) ── */
+
+static SDL_Window  *g_window = NULL;
+static Uint64       g_t0     = 0;
+static float        g_freq   = 0;
+static float        g_last_t = 0;
+static int          g_frame  = 0;
+static int          g_win_w  = 960, g_win_h = 540;
+
+/* ── Settings menu (Enter key) ─────────────────────────────── */
+
+#define MENU_OFF        0
+#define MENU_MAIN       1
+#define MENU_AUDIO      2
+#define MENU_VIDEO      3
+#define MENU_SHADER     4
+#define MENU_VISION     5
+#define MENU_LOOPER     6
+
+static int  menu_state    = MENU_OFF;
+static int  menu_cursor   = 0;
+
+typedef struct { const char *label; int id; } MenuItem;
+
+static const MenuItem main_menu[] = {
+    {"Audio Source",     MENU_AUDIO},
+    {"Shader Editor",   MENU_SHADER},
+    {"Webcam / Video",  MENU_VIDEO},
+    {"Vision / ML",     MENU_VISION},
+    {"Video Looper",    MENU_LOOPER},
+    {NULL, 0}
+};
+
+static void render_menu(int win_w) {
+    if (menu_state == MENU_OFF) return;
+
+    /* Dark overlay background */
+    ovl_rect(0, 0, win_w > OVL_MAX_W ? OVL_MAX_W : win_w, OVL_H, RGBA(0x0A, 0x0A, 0x10, 0xE0));
+
+    const char *title = "SETTINGS";
+    switch (menu_state) {
+    case MENU_AUDIO:  title = "AUDIO SOURCE"; break;
+    case MENU_VIDEO:  title = "WEBCAM / VIDEO"; break;
+    case MENU_SHADER: title = "SHADER EDITOR"; break;
+    case MENU_VISION: title = "VISION / ML"; break;
+    case MENU_LOOPER: title = "VIDEO LOOPER"; break;
+    }
+    ovl_text(8, 4, title, RGBA(0x66, 0xCC, 0xFF, 0xFF));
+    ovl_rect(8, 13, (int)strlen(title) * 6, 1, RGBA(0x33, 0x66, 0x88, 0xFF));
+
+    if (menu_state == MENU_MAIN) {
+        for (int i = 0; main_menu[i].label; i++) {
+            uint32_t col = (i == menu_cursor)
+                ? RGBA(0xFF, 0xFF, 0xFF, 0xFF)
+                : RGBA(0x88, 0x88, 0x88, 0xFF);
+            char line[128];
+            snprintf(line, sizeof(line), "%s %s", (i == menu_cursor) ? ">" : " ", main_menu[i].label);
+            ovl_text(12, 20 + i * 12, line, col);
+        }
+        ovl_text(8, OVL_H - 14, "Up/Down: navigate  Enter: select  Esc: close",
+                 RGBA(0x55, 0x55, 0x55, 0xFF));
+    } else if (menu_state == MENU_AUDIO) {
+        char info[128];
+        if (whip_base)
+            snprintf(info, sizeof(info), "Source: WHIP (%s)", whip_source);
+        else if (use_builtin_audio)
+            snprintf(info, sizeof(info), "Source: System Audio (%d Hz)", builtin_audio.sample_rate);
+        else
+            snprintf(info, sizeof(info), "Source: None");
+        ovl_text(12, 22, info, RGBA(0xCC, 0xCC, 0xCC, 0xFF));
+
+        char bands[128];
+        snprintf(bands, sizeof(bands), "Bass: %.2f  Mid: %.2f  High: %.2f  Peak: %.2f",
+                 au_bass, au_mid, au_high, au_peak);
+        ovl_text(12, 36, bands, RGBA(0x88, 0x88, 0x88, 0xFF));
+        ovl_text(8, OVL_H - 14, "Esc: back", RGBA(0x55, 0x55, 0x55, 0xFF));
+    } else if (menu_state == MENU_VIDEO) {
+        char info[128];
+        if (webcam_enabled && webcam.active)
+            snprintf(info, sizeof(info), "Webcam: %dx%d (iChannel2)", webcam.width, webcam.height);
+        else if (webcam_enabled)
+            snprintf(info, sizeof(info), "Webcam: enabled but inactive");
+        else
+            snprintf(info, sizeof(info), "Webcam: disabled (use -w flag)");
+        ovl_text(12, 22, info, RGBA(0xCC, 0xCC, 0xCC, 0xFF));
+        ovl_text(8, OVL_H - 14, "Esc: back", RGBA(0x55, 0x55, 0x55, 0xFF));
+    } else if (menu_state == MENU_SHADER) {
+        char info[128];
+        snprintf(info, sizeof(info), "Shader: %s", shader_path);
+        ovl_text(12, 22, info, RGBA(0xCC, 0xCC, 0xCC, 0xFF));
+        char cw_info[128];
+        int cw_alive = 0;
+        if (cw_process) {
+            DWORD ec; if (GetExitCodeProcess(cw_process, &ec) && ec == STILL_ACTIVE) cw_alive = 1;
+        }
+        snprintf(cw_info, sizeof(cw_info), "Codewave: %s (%s:%d)",
+                 cw_alive ? "running" : "offline", cw_host, cw_port);
+        ovl_text(12, 36, cw_info, RGBA(0x88, 0x88, 0x88, 0xFF));
+        char lm_info[128];
+        snprintf(lm_info, sizeof(lm_info), "LM Studio: %s @ %s:%d",
+                 lm_model[0] ? lm_model : "not detected", lm_host, lm_port);
+        ovl_text(12, 50, lm_info, RGBA(0x88, 0x88, 0x88, 0xFF));
+        ovl_text(8, OVL_H - 14, "Esc: back", RGBA(0x55, 0x55, 0x55, 0xFF));
+    } else if (menu_state == MENU_VISION) {
+        if (vision_active && vision_base) {
+            VisionHeader *vh = vision_header(vision_base);
+            char info[128];
+            snprintf(info, sizeof(info), "Source: %s  Hands: %d  Pose: %s",
+                     vh->source_name, vh->hand_count,
+                     vh->pose_detected ? "yes" : "no");
+            ovl_text(12, 22, info, RGBA(0xCC, 0xCC, 0xCC, 0xFF));
+            char gestures[128];
+            const char *gnames[] = {"none","open","fist","pinch","point","peace"};
+            snprintf(gestures, sizeof(gestures), "Gesture L: %s  R: %s  Spread L: %.1f R: %.1f",
+                     gnames[vh->gesture_left < 6 ? vh->gesture_left : 0],
+                     gnames[vh->gesture_right < 6 ? vh->gesture_right : 0],
+                     vh->hand_spread_l, vh->hand_spread_r);
+            ovl_text(12, 36, gestures, RGBA(0x88, 0x88, 0x88, 0xFF));
+        } else {
+            ovl_text(12, 22, "Vision: not connected", RGBA(0x88, 0x88, 0x88, 0xFF));
+            ovl_text(12, 36, "Run: python connectors/vision-mediapipe/vision_connector.py",
+                     RGBA(0x55, 0x55, 0x55, 0xFF));
+        }
+        ovl_text(8, OVL_H - 14, "Esc: back", RGBA(0x55, 0x55, 0x55, 0xFF));
+    } else if (menu_state == MENU_LOOPER) {
+        char info[128];
+        if (!vidloop_enabled)
+            snprintf(info, sizeof(info), "Looper: disabled (use --loop flag)");
+        else if (vid_loop.loop_active)
+            snprintf(info, sizeof(info), "Looper: %d frames, %dx%d tiles, phase: %.2f",
+                     vid_loop.loop_len, vid_loop.tile_cols, vid_loop.tile_rows,
+                     vid_loop.internal_phase);
+        else
+            snprintf(info, sizeof(info), "Looper: recording (%d frames buffered)",
+                     vid_loop.total_written);
+        ovl_text(12, 22, info, RGBA(0xCC, 0xCC, 0xCC, 0xFF));
+        ovl_text(8, OVL_H - 14, "Esc: back", RGBA(0x55, 0x55, 0x55, 0xFF));
+    }
+}
+
+/* ── render_frame — called from main loop AND event watcher ── */
+
+static void render_frame(void)
+{
+    /* Handle GL compile test request from chat thread */
+    if (InterlockedCompareExchange(&glsl_test_request, 0, 0) == 1) {
+        glsl_test_compile();
+        InterlockedExchange(&glsl_test_request, 0);
+    }
+
+    /* Chat state machine */
+    long cs = InterlockedCompareExchange(&chat_state, 0, 0);
+    if (cs == CHAT_DONE || cs == CHAT_ERR) {
+        chat_input[0] = 0;
+        chat_input_len = 0;
+        ovl_alpha = 1.0f;
+        InterlockedExchange(&chat_state, CHAT_IDLE);
+    }
+
+    /* Retry WHIP connection */
+    if (!whip_base && !use_builtin_audio && g_frame % 90 == 0)
+        shm_open();
+    if (!whip_base && g_frame % 300 == 0) {
+        if (shm_open() == 0 && use_builtin_audio) {
+            fprintf(stderr, "WHIP connector detected, switching from system audio\n");
+            audio_capture_stop(&builtin_audio);
+            use_builtin_audio = 0;
+        }
+    }
+
+    /* Poll audio */
+    if (whip_base) {
+        if (shm_poll())
+            process_audio(shm_buf, shm_frames);
+    } else if (use_builtin_audio) {
+        static float cap_buf[AC_RING_FRAMES * 2];
+        int n = audio_capture_read(&builtin_audio, cap_buf, 1024);
+        if (n > 0)
+            process_audio(cap_buf, n);
+    }
+
+    /* Hot reload */
+    if (g_frame % 30 == 0)
+        check_reload();
+
+    /* Timing */
+    float now = (float)(SDL_GetPerformanceCounter() - g_t0) / g_freq;
+    float dt  = now - g_last_t;
+    g_last_t = now;
+
+    /* Fade overlay toward 0.1 alpha when idle */
+    if (chat_visible) {
+        ovl_alpha += (0.1f - ovl_alpha) * dt * 0.4f;
+        if (ovl_alpha < 0.1f) ovl_alpha = 0.1f;
+    }
+
+    /* ── Render ──────────────────────────────────── */
+
+    /* Upload audio texture */
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, audio_tex);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, FFT_N, 2,
+                    GL_RED, GL_FLOAT, tex_data);
+
+    /* Bind previous frame as iChannel1 */
+    int fb_prev = 1 - fb_cur;
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, fb_tex[fb_prev]);
+
+    /* Upload webcam as iChannel2 */
+    if (webcam_enabled && webcam.active) {
+        if (webcam_poll(&webcam)) {
+            glActiveTexture(GL_TEXTURE0 + 2);
+            glBindTexture(GL_TEXTURE_2D, cam_tex);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
+                            webcam.width, webcam.height,
+                            GL_RGBA, GL_UNSIGNED_BYTE, webcam.pixels);
+        } else {
+            glActiveTexture(GL_TEXTURE0 + 2);
+            glBindTexture(GL_TEXTURE_2D, cam_tex);
+        }
+    }
+
+    /* Feed webcam frames to video looper */
+    if (vidloop_enabled && webcam_enabled && webcam.active && webcam.pixels) {
+        vidloop_push_frame(&vid_loop, webcam.pixels, webcam.width, webcam.height);
+
+        float bp = 0, bpm_val = 120.0f;
+        if (whip_has_bands && whip_base) {
+            WhipBands *b = whip_bands(whip_base);
+            bp = b->beat_phase;
+            bpm_val = b->bpm > 0 ? b->bpm : 120.0f;
+        }
+
+        uint8_t *loop_frame = NULL;
+        if (vid_loop.loop_active && vid_loop.tile_cols * vid_loop.tile_rows > 1)
+            loop_frame = vidloop_composite(&vid_loop, bp, bpm_val, dt);
+        else
+            loop_frame = vidloop_get_frame(&vid_loop, bp, bpm_val, dt);
+
+        if (loop_frame) {
+            glActiveTexture(GL_TEXTURE3);
+            glBindTexture(GL_TEXTURE_2D, vidloop_tex);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
+                            vid_loop.frame_w, vid_loop.frame_h,
+                            GL_RGBA, GL_UNSIGNED_BYTE, loop_frame);
+        }
+    }
+
+    /* Poll vision connector and upload mask */
+    if (!vision_active && g_frame % 300 == 0)
+        vis_open();
+
+    if (vision_active && vis_poll()) {
+        VisionHeader *vh = vision_header(vision_base);
+        if (vh->features & VISION_HAS_MASK) {
+            glActiveTexture(GL_TEXTURE4);
+            glBindTexture(GL_TEXTURE_2D, mask_tex);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
+                            VISION_MASK_W, VISION_MASK_H,
+                            GL_RED, GL_UNSIGNED_BYTE, vision_mask(vision_base));
+        }
+    }
+
+    /* Render viz into current FBO */
+    glBindFramebuffer(GL_FRAMEBUFFER, fb_fbo[fb_cur]);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    if (viz_prog) {
+        glUseProgram(viz_prog);
+        glUniform1f(glGetUniformLocation(viz_prog, "iTime"), now);
+        glUniform1f(glGetUniformLocation(viz_prog, "iTimeDelta"), dt);
+        glUniform2f(glGetUniformLocation(viz_prog, "iResolution"),
+                    (float)g_win_w, (float)g_win_h);
+        glUniform1i(glGetUniformLocation(viz_prog, "iChannel0"), 0);
+        glUniform1i(glGetUniformLocation(viz_prog, "iChannel1"), 1);
+        glUniform1i(glGetUniformLocation(viz_prog, "iChannel2"), 2);
+        glUniform1f(glGetUniformLocation(viz_prog, "iBass"), au_bass);
+        glUniform1f(glGetUniformLocation(viz_prog, "iMid"),  au_mid);
+        glUniform1f(glGetUniformLocation(viz_prog, "iHigh"), au_high);
+        glUniform1f(glGetUniformLocation(viz_prog, "iPeak"), au_peak);
+        glUniform1f(glGetUniformLocation(viz_prog, "iRMS"),  au_rms);
+
+        /* Extended uniforms (Tier 1+ WHIP) */
+        if (whip_has_bands && whip_base) {
+            WhipBands *b = whip_bands(whip_base);
+            glUniform1f(glGetUniformLocation(viz_prog, "iSub"), b->sub);
+            glUniform1f(glGetUniformLocation(viz_prog, "iBrightness"), b->brightness);
+            glUniform1f(glGetUniformLocation(viz_prog, "iOnset"), b->onset);
+            glUniform1f(glGetUniformLocation(viz_prog, "iEnergyDelta"), b->energy_delta);
+            glUniform1f(glGetUniformLocation(viz_prog, "iBPM"), b->bpm);
+            glUniform1f(glGetUniformLocation(viz_prog, "iBeatPhase"), b->beat_phase);
+        }
+
+        /* Transport uniforms (Tier 2 WHIP) */
+        if (whip_base && whip_header(whip_base)->tier >= 2) {
+            WhipTransport *tr = whip_transport(whip_base);
+            glUniform1f(glGetUniformLocation(viz_prog, "iPlaying"), (float)tr->playing);
+            glUniform1f(glGetUniformLocation(viz_prog, "iSpeed"), tr->speed);
+        }
+
+        /* Video looper texture (iChannel3) */
+        glUniform1i(glGetUniformLocation(viz_prog, "iChannel3"), 3);
+
+        /* Vision mask texture (iChannel4) */
+        glUniform1i(glGetUniformLocation(viz_prog, "iChannel4"), 4);
+
+        /* Vision uniforms */
+        if (vision_active && vision_base) {
+            VisionHeader *vh = vision_header(vision_base);
+            glUniform1f(glGetUniformLocation(viz_prog, "iHandCount"), (float)vh->hand_count);
+            glUniform1f(glGetUniformLocation(viz_prog, "iPoseDetected"), (float)vh->pose_detected);
+            glUniform1f(glGetUniformLocation(viz_prog, "iHandSpreadL"), vh->hand_spread_l);
+            glUniform1f(glGetUniformLocation(viz_prog, "iHandSpreadR"), vh->hand_spread_r);
+            glUniform1f(glGetUniformLocation(viz_prog, "iGestureL"), (float)vh->gesture_left);
+            glUniform1f(glGetUniformLocation(viz_prog, "iGestureR"), (float)vh->gesture_right);
+            glUniform1f(glGetUniformLocation(viz_prog, "iBodyCenterX"), vh->body_center_x);
+            glUniform1f(glGetUniformLocation(viz_prog, "iBodyCenterY"), vh->body_center_y);
+            glUniform1f(glGetUniformLocation(viz_prog, "iBodyHeight"), vh->body_height);
+
+            if (vh->hand_count > 0 && (vh->features & VISION_HAS_HANDS)) {
+                VisionPoint3 *lh = vision_hand_left(vision_base);
+                VisionPoint3 *rh = vision_hand_right(vision_base);
+                glUniform2f(glGetUniformLocation(viz_prog, "iHandPosL"),
+                            lh[8].x, lh[8].y);
+                glUniform2f(glGetUniformLocation(viz_prog, "iHandPosR"),
+                            rh[8].x, rh[8].y);
+            }
+        }
+
+        /* Video loop state */
+        glUniform1f(glGetUniformLocation(viz_prog, "iLoopActive"),
+                    (float)(vidloop_enabled && vid_loop.loop_active));
+        glUniform1f(glGetUniformLocation(viz_prog, "iLoopPhase"),
+                    vid_loop.internal_phase);
+
+        glBindVertexArray(vao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+
+    /* Blit current FBO to screen */
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fb_fbo[fb_cur]);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
+    glBlitFramebuffer(0, 0, fb_w, fb_h, 0, 0, g_win_w, g_win_h,
+                      GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+    /* Swap ping-pong */
+    fb_cur = fb_prev;
+
+    /* Draw overlay (chat or settings menu) */
+    if ((chat_visible || menu_state != MENU_OFF) && ovl_prog) {
+        if (menu_state != MENU_OFF) {
+            ovl_w = g_win_w > OVL_MAX_W ? OVL_MAX_W : g_win_w;
+            memset(ovl_buf, 0, ovl_w * OVL_H * sizeof(uint32_t));
+            render_menu(g_win_w);
+        } else {
+            render_overlay(g_win_w);
+        }
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, ovl_tex);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, ovl_w, OVL_H,
+                        GL_RGBA, GL_UNSIGNED_BYTE, ovl_buf);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glUseProgram(ovl_prog);
+        glUniform1i(glGetUniformLocation(ovl_prog, "uTex"), 0);
+        glUniform2f(glGetUniformLocation(ovl_prog, "uRes"),
+                    (float)g_win_w, (float)g_win_h);
+        glUniform1f(glGetUniformLocation(ovl_prog, "uOvlH"), (float)OVL_H);
+        glUniform1f(glGetUniformLocation(ovl_prog, "uAlpha"),
+                    menu_state != MENU_OFF ? 1.0f : ovl_alpha);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glDisable(GL_BLEND);
+    }
+
+    SDL_GL_SwapWindow(g_window);
+    g_frame++;
+}
+
+/* ── Event watcher — renders during window drag/resize ─────── */
+
+static int SDLCALL event_watcher(void *data, SDL_Event *event)
+{
+    (void)data;
+    if (event->type == SDL_WINDOWEVENT) {
+        if (event->window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
+            g_win_w = event->window.data1;
+            g_win_h = event->window.data2;
+            glViewport(0, 0, g_win_w, g_win_h);
+            glBindTexture(GL_TEXTURE_2D, ovl_tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, g_win_w, OVL_H, 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            fb_setup(g_win_w, g_win_h);
+        }
+        if (event->window.event == SDL_WINDOWEVENT_EXPOSED ||
+            event->window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
+            render_frame();
+        }
+    }
+    return 0;
+}
+
 /* ── Main ──────────────────────────────────────────────────── */
 
 int main(int argc, char *argv[])
@@ -1148,6 +1650,8 @@ int main(int argc, char *argv[])
             cw_port = atoi(argv[++i]);
         else if (strcmp(argv[i], "-w") == 0 || strcmp(argv[i], "--webcam") == 0)
             webcam_enabled = 1;
+        else if (strcmp(argv[i], "--loop") == 0)
+            vidloop_enabled = 1;
         else {
             fprintf(stderr, "wavehaze — GLSL audio visualizer\n"
                 "  -s PATH    Shader file (default: default.glsl)\n"
@@ -1156,6 +1660,7 @@ int main(int argc, char *argv[])
                 "  -ch HOST   codewave host (default: %s)\n"
                 "  -cp PORT   codewave port (default: %d)\n"
                 "  -w         Enable webcam input (iChannel2)\n"
+                "  --loop     Enable video looper (iChannel3)\n"
                 "  Tab        Toggle chat overlay\n", lm_host, lm_port, cw_host, cw_port);
             return 0;
         }
@@ -1236,6 +1741,25 @@ int main(int argc, char *argv[])
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
+    /* Video looper texture (iChannel3) */
+    glGenTextures(1, &vidloop_tex);
+    glBindTexture(GL_TEXTURE_2D, vidloop_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 640, 480, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+    /* Vision segmentation mask texture (iChannel4) */
+    glGenTextures(1, &mask_tex);
+    glBindTexture(GL_TEXTURE_2D, mask_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RED, VISION_MASK_W, VISION_MASK_H, 0,
+                 GL_RED, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
     /* Ping-pong FBOs for feedback */
     fb_setup(win_w, win_h);
 
@@ -1284,6 +1808,26 @@ int main(int argc, char *argv[])
         }
     }
 
+    /* Init video looper (uses webcam frames) */
+    if (vidloop_enabled && webcam_enabled) {
+        int vw = webcam.active ? webcam.width : 640;
+        int vh = webcam.active ? webcam.height : 480;
+        if (vidloop_init(&vid_loop, vw, vh, VIDLOOP_MAX_FRAMES) == 0) {
+            vidloop_set_tiles(&vid_loop, 2, 2);  /* default 2x2 grid */
+            fprintf(stderr, "Video looper: %dx%d, %d frame buffer\n", vw, vh, VIDLOOP_MAX_FRAMES);
+        } else {
+            fprintf(stderr, "Video looper: init failed\n");
+            vidloop_enabled = 0;
+        }
+    }
+
+    /* Try to connect vision shared memory */
+    if (vis_open() == 0) {
+        fprintf(stderr, "Vision: connected\n");
+    } else {
+        fprintf(stderr, "Vision: not available (will retry)\n");
+    }
+
     /* Detect LM Studio model */
     detect_model();
     if (lm_model[0])
@@ -1295,13 +1839,20 @@ int main(int argc, char *argv[])
     cw_start();
     fprintf(stderr, "codewave: %s:%d\n", cw_host, cw_port);
 
-    fprintf(stderr, "\n== wavehaze running ==\n  Shader: %s\n  Tab = toggle chat\n\n", shader_path);
+    fprintf(stderr, "\n== wavehaze running ==\n  Shader: %s\n  Tab = chat  Enter = settings\n\n", shader_path);
 
-    /* Main loop */
-    Uint64 t0 = SDL_GetPerformanceCounter();
-    float freq = (float)SDL_GetPerformanceFrequency();
-    float last_t = 0;
-    int frame = 0;
+    /* Init render state globals */
+    g_window = window;
+    g_t0     = SDL_GetPerformanceCounter();
+    g_freq   = (float)SDL_GetPerformanceFrequency();
+    g_last_t = 0;
+    g_frame  = 0;
+    g_win_w  = win_w;
+    g_win_h  = win_h;
+
+    /* Register event watcher so rendering continues during window drag/resize */
+    SDL_AddEventWatch(event_watcher, NULL);
+
     int running = 1;
 
     while (running) {
@@ -1313,28 +1864,69 @@ int main(int argc, char *argv[])
                 break;
 
             case SDL_WINDOWEVENT:
+                /* Size changes handled by event_watcher for live resize */
                 if (ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
-                    win_w = ev.window.data1;
-                    win_h = ev.window.data2;
-                    glViewport(0, 0, win_w, win_h);
-                    glBindTexture(GL_TEXTURE_2D, ovl_tex);
-                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, win_w, OVL_H, 0,
-                                 GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-                    fb_setup(win_w, win_h);
+                    g_win_w = ev.window.data1;
+                    g_win_h = ev.window.data2;
                 }
                 break;
 
             case SDL_KEYDOWN:
-                if (ev.key.keysym.sym == SDLK_TAB) {
+                /* Settings menu takes priority */
+                if (menu_state != MENU_OFF) {
+                    if (ev.key.keysym.sym == SDLK_ESCAPE) {
+                        if (menu_state == MENU_MAIN)
+                            menu_state = MENU_OFF;
+                        else {
+                            menu_state = MENU_MAIN;
+                            menu_cursor = 0;
+                        }
+                    } else if (menu_state == MENU_MAIN) {
+                        if (ev.key.keysym.sym == SDLK_UP) {
+                            menu_cursor--;
+                            int count = 0;
+                            while (main_menu[count].label) count++;
+                            if (menu_cursor < 0) menu_cursor = count - 1;
+                        } else if (ev.key.keysym.sym == SDLK_DOWN) {
+                            menu_cursor++;
+                            int count = 0;
+                            while (main_menu[count].label) count++;
+                            if (menu_cursor >= count) menu_cursor = 0;
+                        } else if (ev.key.keysym.sym == SDLK_RETURN) {
+                            menu_state = main_menu[menu_cursor].id;
+                        }
+                    }
+                    break;
+                }
+
+                if (ev.key.keysym.sym == SDLK_r && !chat_visible) {
+                    /* R = randomize shader input values */
+                    au_bass = (float)(rand() % 1000) / 1000.0f;
+                    au_mid  = (float)(rand() % 1000) / 1000.0f;
+                    au_high = (float)(rand() % 1000) / 1000.0f;
+                    au_peak = (float)(rand() % 1000) / 1000.0f;
+                    au_rms  = 0.2f + (float)(rand() % 600) / 1000.0f;
+                    /* Randomize FFT bins for visual variety */
+                    for (int i = 0; i < FFT_N / 2; i++)
+                        fft_smooth[i] = (float)(rand() % 1000) / 1000.0f;
+                    /* Repack texture data */
+                    for (int i = 0; i < FFT_N; i++) {
+                        tex_data[i]         = ((float)(rand() % 2000) - 1000.0f) / 1000.0f;
+                        tex_data[FFT_N + i] = (i < FFT_N / 2) ? fft_smooth[i] : 0;
+                    }
+                } else if (ev.key.keysym.sym == SDLK_TAB) {
                     chat_visible = !chat_visible;
                     if (chat_visible) { SDL_StartTextInput(); ovl_alpha = 1.0f; }
                     else SDL_StopTextInput();
+                } else if (ev.key.keysym.sym == SDLK_RETURN && !chat_visible) {
+                    /* Enter opens settings menu when chat is closed */
+                    menu_state = MENU_MAIN;
+                    menu_cursor = 0;
                 } else if (chat_visible) {
                     if (ev.key.keysym.sym == SDLK_RETURN) {
                         ovl_alpha = 1.0f;
                         if (chat_input_len > 0 &&
                             InterlockedCompareExchange(&chat_state, 0, 0) == CHAT_IDLE) {
-                            /* Auto-detect model on first use if needed */
                             if (!lm_model[0]) detect_model();
                             if (!lm_model[0]) {
                                 chat_add("LM Studio offline", 0, 1);
@@ -1360,7 +1952,7 @@ int main(int argc, char *argv[])
                 break;
 
             case SDL_TEXTINPUT:
-                if (chat_visible) {
+                if (chat_visible && menu_state == MENU_OFF) {
                     ovl_alpha = 1.0f;
                     int len = (int)strlen(ev.text.text);
                     if (chat_input_len + len < INPUT_LEN - 1) {
@@ -1373,170 +1965,21 @@ int main(int argc, char *argv[])
             }
         }
 
-        /* Handle GL compile test request from chat thread */
-        if (InterlockedCompareExchange(&glsl_test_request, 0, 0) == 1) {
-            glsl_test_compile();
-            InterlockedExchange(&glsl_test_request, 0);
-        }
-
-        /* Chat state machine */
-        long cs = InterlockedCompareExchange(&chat_state, 0, 0);
-        if (cs == CHAT_DONE || cs == CHAT_ERR) {
-            chat_input[0] = 0;
-            chat_input_len = 0;
-            ovl_alpha = 1.0f;   /* pop on response */
-            InterlockedExchange(&chat_state, CHAT_IDLE);
-        }
-
-
-        /* Retry WHIP connection (switch away from built-in if connector appears) */
-        if (!whip_base && !use_builtin_audio && frame % 90 == 0)
-            shm_open();
-        if (!whip_base && frame % 300 == 0) {
-            /* Periodically check if a WHIP connector has appeared */
-            if (shm_open() == 0 && use_builtin_audio) {
-                fprintf(stderr, "WHIP connector detected, switching from system audio\n");
-                audio_capture_stop(&builtin_audio);
-                use_builtin_audio = 0;
-            }
-        }
-
-        /* Poll audio — from WHIP or built-in capture */
-        if (whip_base) {
-            if (shm_poll())
-                process_audio(shm_buf, shm_frames);
-        } else if (use_builtin_audio) {
-            static float cap_buf[AC_RING_FRAMES * 2];
-            int n = audio_capture_read(&builtin_audio, cap_buf, 1024);
-            if (n > 0)
-                process_audio(cap_buf, n);
-        }
-
-        /* Hot reload */
-        if (frame % 30 == 0)
-            check_reload();
-
-        /* Timing */
-        float now = (float)(SDL_GetPerformanceCounter() - t0) / freq;
-        float dt  = now - last_t;
-        last_t = now;
-
-        /* Fade overlay toward 0.1 alpha when idle */
-        if (chat_visible) {
-            ovl_alpha += (0.1f - ovl_alpha) * dt * 0.4f;
-            if (ovl_alpha < 0.1f) ovl_alpha = 0.1f;
-        }
-
-        /* ── Render ──────────────────────────────────── */
-
-        /* Upload audio texture */
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, audio_tex);
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, FFT_N, 2,
-                        GL_RED, GL_FLOAT, tex_data);
-
-        /* Bind previous frame as iChannel1 */
-        int fb_prev = 1 - fb_cur;
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, fb_tex[fb_prev]);
-
-        /* Upload webcam as iChannel2 */
-        if (webcam_enabled && webcam.active) {
-            if (webcam_poll(&webcam)) {
-                glActiveTexture(GL_TEXTURE0 + 2);
-                glBindTexture(GL_TEXTURE_2D, cam_tex);
-                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
-                                webcam.width, webcam.height,
-                                GL_RGBA, GL_UNSIGNED_BYTE, webcam.pixels);
-            } else {
-                glActiveTexture(GL_TEXTURE0 + 2);
-                glBindTexture(GL_TEXTURE_2D, cam_tex);
-            }
-        }
-
-        /* Render viz into current FBO */
-        glBindFramebuffer(GL_FRAMEBUFFER, fb_fbo[fb_cur]);
-        glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
-
-        if (viz_prog) {
-            glUseProgram(viz_prog);
-            glUniform1f(glGetUniformLocation(viz_prog, "iTime"), now);
-            glUniform1f(glGetUniformLocation(viz_prog, "iTimeDelta"), dt);
-            glUniform2f(glGetUniformLocation(viz_prog, "iResolution"),
-                        (float)win_w, (float)win_h);
-            glUniform1i(glGetUniformLocation(viz_prog, "iChannel0"), 0);
-            glUniform1i(glGetUniformLocation(viz_prog, "iChannel1"), 1);
-            glUniform1i(glGetUniformLocation(viz_prog, "iChannel2"), 2);
-            glUniform1f(glGetUniformLocation(viz_prog, "iBass"), au_bass);
-            glUniform1f(glGetUniformLocation(viz_prog, "iMid"),  au_mid);
-            glUniform1f(glGetUniformLocation(viz_prog, "iHigh"), au_high);
-            glUniform1f(glGetUniformLocation(viz_prog, "iPeak"), au_peak);
-            glUniform1f(glGetUniformLocation(viz_prog, "iRMS"),  au_rms);
-
-            /* Extended uniforms (Tier 1+ WHIP) */
-            if (whip_has_bands && whip_base) {
-                WhipBands *b = whip_bands(whip_base);
-                glUniform1f(glGetUniformLocation(viz_prog, "iSub"), b->sub);
-                glUniform1f(glGetUniformLocation(viz_prog, "iBrightness"), b->brightness);
-                glUniform1f(glGetUniformLocation(viz_prog, "iOnset"), b->onset);
-                glUniform1f(glGetUniformLocation(viz_prog, "iEnergyDelta"), b->energy_delta);
-                glUniform1f(glGetUniformLocation(viz_prog, "iBPM"), b->bpm);
-                glUniform1f(glGetUniformLocation(viz_prog, "iBeatPhase"), b->beat_phase);
-            }
-
-            /* Transport uniforms (Tier 2 WHIP) */
-            if (whip_base && whip_header(whip_base)->tier >= 2) {
-                WhipTransport *tr = whip_transport(whip_base);
-                glUniform1f(glGetUniformLocation(viz_prog, "iPlaying"), (float)tr->playing);
-                glUniform1f(glGetUniformLocation(viz_prog, "iSpeed"), tr->speed);
-            }
-
-            glBindVertexArray(vao);
-            glDrawArrays(GL_TRIANGLES, 0, 3);
-        }
-
-        /* Blit current FBO to screen */
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, fb_fbo[fb_cur]);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
-        glBlitFramebuffer(0, 0, fb_w, fb_h, 0, 0, win_w, win_h,
-                          GL_COLOR_BUFFER_BIT, GL_NEAREST);
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-
-        /* Swap ping-pong */
-        fb_cur = fb_prev;
-
-        /* Draw chat overlay */
-        if (chat_visible && ovl_prog) {
-            render_overlay(win_w);
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, ovl_tex);
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, ovl_w, OVL_H,
-                            GL_RGBA, GL_UNSIGNED_BYTE, ovl_buf);
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            glUseProgram(ovl_prog);
-            glUniform1i(glGetUniformLocation(ovl_prog, "uTex"), 0);
-            glUniform2f(glGetUniformLocation(ovl_prog, "uRes"),
-                        (float)win_w, (float)win_h);
-            glUniform1f(glGetUniformLocation(ovl_prog, "uOvlH"), (float)OVL_H);
-            glUniform1f(glGetUniformLocation(ovl_prog, "uAlpha"), ovl_alpha);
-            glDrawArrays(GL_TRIANGLES, 0, 3);
-            glDisable(GL_BLEND);
-        }
-
-        SDL_GL_SwapWindow(window);
-        frame++;
+        render_frame();
     }
 
     /* Cleanup */
     if (use_builtin_audio) audio_capture_stop(&builtin_audio);
     if (webcam_enabled && webcam.active) webcam_close(&webcam);
+    if (vidloop_enabled) vidloop_destroy(&vid_loop);
+    vis_close();
     shm_close();
     if (viz_prog) glDeleteProgram(viz_prog);
     if (ovl_prog) glDeleteProgram(ovl_prog);
     if (audio_tex) glDeleteTextures(1, &audio_tex);
-    if (cam_tex)   glDeleteTextures(1, &cam_tex);
+    if (cam_tex)       glDeleteTextures(1, &cam_tex);
+    if (vidloop_tex)   glDeleteTextures(1, &vidloop_tex);
+    if (mask_tex)      glDeleteTextures(1, &mask_tex);
     if (ovl_tex)   glDeleteTextures(1, &ovl_tex);
     if (fb_fbo[0]) glDeleteFramebuffers(2, fb_fbo);
     if (fb_tex[0]) glDeleteTextures(2, fb_tex);
